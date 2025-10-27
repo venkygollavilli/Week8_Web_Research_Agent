@@ -14,7 +14,7 @@ load_dotenv()
 from langchain_community.tools.tavily_search import TavilySearchResults
 from langchain_groq import ChatGroq  #LLM connector for Groq's API
 from langchain_core.messages import BaseMessage, HumanMessage   #BaseMessage is bluePrint OR Template for messagge,HumanMessage iis from user
-from langgraph.prebuilt import create_react_agent  # provides a ready-made agent that follows the ReAct (Reasoning + Acting) workflow.
+from langchain.agents import create_agent # provides a ready-made agent that follows the ReAct (Reasoning + Acting) workflow.
 from langgraph.graph import StateGraph, END #StateGraph to design agent workflows as connected steps ,END to indicate the end of the workflow,
 from langchain_core.runnables import RunnableConfig  #gives you powerful, per-run control over agent, chain, or node execution
 #CACHING IMPORTS
@@ -54,10 +54,10 @@ Process Rules:
 """
 
 #CREATE THE AGENT RUNNABLE 
-agent_executor = create_react_agent(
+agent_executor = create_agent(
     model=model, 
     tools=tools, 
-    prompt=AGENT_PROMPT,
+    system_prompt=AGENT_PROMPT,
 )
 logging.info("Agent Executor (ReAct core) created.")
 
@@ -132,27 +132,17 @@ if __name__ == "__main__":
     initial_message = HumanMessage(content=research_topic)
     initial_state = {"messages": [initial_message]}
     
-    # Run 1: Should be slow (no cache hit)
     try:
         final_result = app.invoke(initial_state)
-
-        print("Run 1 complete (First execution).")
-        
-        # TEST CACHE HIT 
-        print(f"STARTING RESEARCH (Run 2 - CACHE TEST) on: {research_topic}")
-        print("If successful, this run will be instant.")
-        
-        # Run 2: Should be INSTANT (cache hit)
-        final_result_cached = app.invoke(initial_state)
-        final_content = final_result_cached.get('final_report', 'Report generation failed or was empty.')
+        final_content = final_result.get('final_report', 'Report generation failed or was empty.')
         
         # Clean up the Final Answer phrase for display
         if final_content.startswith("Final Answer:"):
              final_content = final_content.replace("Final Answer:", "").strip()
 
-        print("Run 2 complete (Instantaneously from Cache).")
-        print("Final Report Snippet (from Cache):")
-        print(final_content[:150] + "...")
+        print("Research complete.")
+        print("Final Report Snippet :")
+        print(final_content)
         logging.info(f"LangSmith Trace: Check the dashboard for project: {os.getenv('LANGCHAIN_PROJECT')}")
     except Exception as e:
         logging.critical(f"Agent execution failed unexpectedly: {e}")
