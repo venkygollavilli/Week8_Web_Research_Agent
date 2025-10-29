@@ -9,8 +9,7 @@ from dotenv import load_dotenv
 
 from langchain_community.tools.tavily_search import TavilySearchResults
 from langchain_groq import ChatGroq  #LLM connector for Groq's API
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.messages import BaseMessage   #BaseMessage is bluePrint OR Template for messagge
+from langchain_core.messages import BaseMessage,HumanMessage   #BaseMessage is bluePrint OR Template for messagge
 from langchain.agents import create_agent  # provides a ready-made agent that follows the ReAct (Reasoning + Acting) workflow.
 from langgraph.graph import StateGraph, END#StateGraph to design agent workflows as connected steps ,END to indicate the end of the workflow,
 from langchain_core.runnables import RunnableConfig  #gives you powerful, per-run control over agent, chain, or node execution
@@ -36,9 +35,8 @@ class AgentState(TypedDict):
     messages: Annotated[List[BaseMessage], add]
     final_report: str
 
-# Modern ChatPromptTemplate using tuple style
-chat_prompt = ChatPromptTemplate([
-    ("system", """
+# Use plain string for system prompt!
+AGENT_PROMPT = """
 You are WebSmith, a highly capable Web Research Agent. Your goal is to conduct reliable, source-backed research on the user's topic and deliver a thorough, easy-to-follow report in clear Markdown.
 
 ## Workflow (Follow Rigorously)
@@ -66,21 +64,15 @@ You are WebSmith, a highly capable Web Research Agent. Your goal is to conduct r
 3. Only produce the final report when sufficient evidence and clarity is gathered.
 
 Be explicit about each step you take. If something is unclear, explain your reasoning in the "Thought" section before acting.
-    """),
-    ("user", "{research_topic}")
-])
+"""
 
 # Create agent runnable with the prompt template
 agent_executor = create_agent(
     model=model,
     tools=tools,
-    system_prompt=chat_prompt
+    system_prompt=AGENT_PROMPT
 )
 logging.info("Agent Executor (ReAct core) created.")
-#A helper function to format the initial user message based on the topic and correctly wrap it in the defined ChatPromptTemplate
-def create_initial_messages(research_topic: str):
-    return chat_prompt.format_messages(research_topic=research_topic)
-
 # LangGraph nodes and routing logic
 def run_agent_node(state: AgentState, config: RunnableConfig):
     logging.info("Running agent node to determine next action...")
@@ -107,7 +99,7 @@ workflow = StateGraph(AgentState)
 workflow.add_node(
     "agent",
     run_agent_node,
-    cache_policy=CachePolicy(ttl=3600)
+    cache_policy=CachePolicy(ttl=86400)
 )
 workflow.set_entry_point("agent")
 workflow.add_conditional_edges(
@@ -137,8 +129,8 @@ if __name__ == "__main__":
     print(f"STARTING RESEARCH (Run 1) on: {research_topic}")
     logging.info("Execution started. Check your LangSmith dashboard for live tracing.")
 
-    initial_messages = create_initial_messages(research_topic)
-    initial_state = {"messages": initial_messages}
+    initial_messages = HumanMessage(content=research_topic)
+    initial_state = {"messages": [initial_messages]}
 
     try:
         final_result = app.invoke(initial_state)
