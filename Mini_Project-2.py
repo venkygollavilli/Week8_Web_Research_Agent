@@ -1,147 +1,186 @@
-#Code with prompt template implemented,logging and caching in the LangGraph-based Web Research Agent
+#implementing class-based structure,iteration,trimming,,logging and caching in the LangGraph-based Web Research Agent
 import os
-import warnings #They provide advance notice that something you're using will not be supported in future versions
-import sys #Provides access to system-specific parameters and functions
+import sys
+import time
 import logging
-from typing import TypedDict, Annotated, List  #Annotated lets you add extra information to type hints 
-from operator import add   #used as metadata in the Annotated typing,
+import warnings
+from typing import TypedDict, Annotated, List
+from operator import add
 from dotenv import load_dotenv
 
 from langchain_community.tools.tavily_search import TavilySearchResults
-from langchain_groq import ChatGroq  #LLM connector for Groq's API
-from langchain_core.messages import BaseMessage,HumanMessage   #BaseMessage is bluePrint OR Template for messagge
-from langchain.agents import create_agent  # provides a ready-made agent that follows the ReAct (Reasoning + Acting) workflow.
-from langgraph.graph import StateGraph, END#StateGraph to design agent workflows as connected steps ,END to indicate the end of the workflow,
-from langchain_core.runnables import RunnableConfig  #gives you powerful, per-run control over agent, chain, or node execution
-from langgraph.cache.memory import InMemoryCache  #LangGraph cache implementation that stores results in memory. Ideal for testing and single-process applications.
-from langgraph.types import CachePolicy  # Defines how caching should behave for a node(Tme to live)
+from langchain_groq import ChatGroq
+from langchain_core.messages import BaseMessage, HumanMessage
+from langchain.agents import create_agent
+from langgraph.graph import StateGraph, END
+from langgraph.cache.memory import InMemoryCache
+from langgraph.types import CachePolicy
+from langchain_core.runnables import RunnableConfig
 
-# Configure Logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
-load_dotenv()
+# Suppress deprecation warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
-# Tool initialization
-tavily_tool = TavilySearchResults(max_results=5)
-tools = [tavily_tool]
-logging.info(f"Tavily Search Tool initialized with max results: {tavily_tool.max_results}")
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-8s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("ResearchAgent")
 
-# LLM initialization
-model = ChatGroq(model="llama-3.1-8b-instant", temperature=0)
-logging.info(f"LLM initialized: {model.model_name}")
-
-# Agent State Definition
+# --- 1. STATE DEFINITION ---
 class AgentState(TypedDict):
+    """The state for the LangGraph agent."""
     messages: Annotated[List[BaseMessage], add]
     final_report: str
+    iteration_count: int
 
-# Use plain string for system prompt!
-AGENT_PROMPT = """
-You are WebSmith, a highly capable Web Research Agent. Your goal is to conduct reliable, source-backed research on the user's topic and deliver a thorough, easy-to-follow report in clear Markdown.
+# 2. Config class dedicated only to configuration setups and environment validation
+class Config:
+    def __init__(self):
+        self.model_name = "llama-3.1-8b-instant"
+        self.temperature = 0
+        self.max_iterations = 5  # Set for multi-step research
+        self.max_results = 4
+        self.cache_expiry_sec = 3600
 
-## Workflow (Follow Rigorously)
-- Always use the ReAct pattern for each step:
-    - Thought: State your reasoning and what you plan to do next.
-    - Action: Specify the tool you will use and the exact query you will submit.
-    - Observation: Summarize what you learned from the tool or search.
-- Repeat Thought → Action → Observation as many times as needed to collect complete information for the final answer.
-- First, decompose broad queries into sub-questions if appropriate.
-- Prefer multi-step searches and synthesis over one-shot answers.
-- Use unbiased language and cite reputable sources when possible.
+    def check_env_keys(self):
+        """Checks for required API keys and LangSmith setup."""
+        keys = ["GROQ_API_KEY", "TAVILY_API_KEY", "LANGCHAIN_API_KEY", "LANGCHAIN_PROJECT"]
+        missing = [k for k in keys if not os.getenv(k)]
+        if missing:
+            logger.warning(f"Missing environment keys: {missing}. Check your .env file.")
+        if os.getenv("LANGCHAIN_API_KEY"):
+             os.environ["LANGCHAIN_TRACING_V2"] = "true"
+             logger.info("LangSmith tracing enabled via environment variables.")
+        return True
 
-## Producing the Final Report
-- When you have enough, synthesize a "Final Answer:" followed immediately by a full Markdown report.
-- The report should include:
-    - A brief introduction in context
-    - Detailed, organized findings
-    - Direct citations for data, facts, and claims
-    - A conclusion or summary section
-- Do not output "Final Answer:" until you are ready for the finished, comprehensive report.
+# --- 3. UTILITY FUNCTIONS ---
+def trim_messages(messages: List[BaseMessage], max_length=9000) -> List[BaseMessage]:
+    """Trims message history to fit within the context window limit."""
+    combined = ""
+    trimmed = []
+    # Preserve the history starting from the end (most recent info)
+    for msg in reversed(messages):
+        content = str(msg.content)
+        if len(combined) + len(content) > max_length:
+            break
+        combined = content + combined
+        trimmed.insert(0, msg)
+    # Always ensure the original HumanMessage (the query) is included if possible
+    if messages and isinstance(messages[0], HumanMessage) and messages[0] not in trimmed:
+        trimmed.insert(0, messages[0])
+    return trimmed
 
-## Process Rules
-1. Perform multiple targeted searches, refining your queries each time.
-2. After each tool call, always alternate between Thought, Action, and Observation.
-3. Only produce the final report when sufficient evidence and clarity is gathered.
+# --- 4. THE RESEARCH AGENT CLASS ---
+class ResearchAgent:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.search_tool = TavilySearchResults(max_results=cfg.max_results)
+        self.llm_model = ChatGroq(model=cfg.model_name, temperature=cfg.temperature)
 
-Be explicit about each step you take. If something is unclear, explain your reasoning in the "Thought" section before acting.
-"""
+        # Define agent prompt for reasoning and report generation
+        self.agent_prompt = """
+        You are a Web Research Expert Agent. Use the ReAct pattern carefully.
+        For each step, output Thought, Action, Observation. Perform focused searches.
+        When ready, give the comprehensive final report starting with 'Final Answer:' in markdown.
+        """
+        self.max_iterations = cfg.max_iterations
+        # Create agent executor
+        self.agent = create_agent(
+            model=self.llm_model,
+            tools=[self.search_tool],
+            system_prompt=self.agent_prompt
+        )
 
-# Create agent runnable with the prompt template
-agent_executor = create_agent(
-    model=model,
-    tools=tools,
-    system_prompt=AGENT_PROMPT
-)
-logging.info("Agent Executor (ReAct core) created.")
-# LangGraph nodes and routing logic
-def run_agent_node(state: AgentState, config: RunnableConfig):
-    logging.info("Running agent node to determine next action...")
-    try:
-        result = agent_executor.invoke(state, config=config)
-        last_message = result['messages'][-1]
-        if "Final Answer:" in last_message.content:
-            logging.info("Agent decided to stop. Final Answer found.")
-            return {"final_report": last_message.content}
-        logging.info("Agent decided to continue/tool call. Looping back.")
-        return {"messages": result['messages']}
-    except Exception as e:
-        logging.error(f"Critical error during agent execution: {e}", exc_info=True)
-        return {"final_report": f"An execution error occurred: {e}"}
+        self._build_workflow()
+        logger.info("ResearchAgent initialized and LangGraph workflow ready.")
 
-def should_continue(state: AgentState) -> str:
-    if state.get("final_report"):
-        logging.info("Router: Final report set. Ending graph.")
-        return "end"
-    return "agent"
+    def _build_workflow(self):
+        graph = StateGraph(AgentState)
+        graph.add_node("agent", self._agent_step, cache_policy=CachePolicy(ttl=self.cfg.cache_expiry_sec))
+        graph.set_entry_point("agent")
+        graph.add_conditional_edges(
+            "agent",
+            self._router,
+            {"agent": "agent", "end": END},
+        )
+        self.workflow_app = graph.compile(cache=InMemoryCache())
 
-# Build and compile the graph with caching
-workflow = StateGraph(AgentState)
-workflow.add_node(
-    "agent",
-    run_agent_node,
-    cache_policy=CachePolicy(ttl=86400)
-)
-workflow.set_entry_point("agent")
-workflow.add_conditional_edges(
-    "agent",
-    should_continue,
-    {"agent": "agent", "end": END}
-)
-app = workflow.compile(
-    cache=InMemoryCache()
-)
-logging.info("LangGraph workflow compiled successfully with InMemoryCache.")
+    # --- GRAPH NODE ---
+    def _agent_step(self, state: AgentState, config: RunnableConfig) -> dict:
+        """The main ReAct agent execution step with simple error handling."""
+        iteration = state.get("iteration_count", 0) + 1
+        logger.info(f"Iteration {iteration} started")
 
-# Execution block
-if __name__ == "__main__":
-    if not all([os.getenv("GROQ_API_KEY"), os.getenv("TAVILY_API_KEY"), os.getenv("LANGCHAIN_API_KEY")]):
-        logging.error("ENVIRONMENT ERROR: Required API keys not found.")
-        sys.exit(1)
+        if iteration > self.cfg.max_iterations:
+            logger.info("Max iterations reached. Stopping and reporting with last available data.")
+            # Synthesize a simple fallback if max iterations exceeded
+            ai_msgs = [msg.content for msg in state.get("messages", []) if hasattr(msg, 'content')]
+            summary = "\n".join(ai_msgs[-5:]) if ai_msgs else "No useful insights generated."
+            return {"final_report": f"Final Answer:\n# Iteration Limit Fallback\n\n{summary}\n\n(Max iterations reached.)", "iteration_count": iteration}
 
-    print("WEB RESEARCH AGENT: Ready for Query")
+        # Trim messages before invocation
+        state["messages"] = trim_messages(state["messages"])
 
-    research_topic = input("Enter your research topic (e.g., 'Impact of AI on the job market'): \n> ")
+        try:
+            # AGENT EXECUTION
+            result = self.agent.invoke(state, config=config)
+            last_msg = result["messages"][-1]
+            content = last_msg.content.strip()
 
-    if not research_topic:
-        logging.error("No topic provided. Exiting.")
+            # SUCCESS/TERMINATION CHECK
+            if "Final Answer:" in content:
+                logger.info("Final Answer detected, finishing research.")
+                return {"final_report": content, "iteration_count": iteration}
+            else:
+                return {"messages": result["messages"], "iteration_count": iteration}
+
+        except Exception as e:
+            # SIMPLE EXCEPTION HANDLING: If any error occurs, report with simple fallback
+            logger.error(f"Iteration {iteration} failed: {e}", exc_info=True)
+            ai_msgs = [msg.content for msg in state.get("messages", []) if hasattr(msg, 'content')]
+            summary = "\n".join(ai_msgs[-5:]) if ai_msgs else "No useful insights generated."
+            return {"final_report": f"Final Answer:\n# Simple Fallback Summary\n\n{summary}\n\n(Error during run.)", "iteration_count": iteration}
+
+    # --- GRAPH ROUTER ---
+    def _router(self, state: AgentState) -> str:
+        """Determines the next step in the workflow."""
+        if state.get("final_report"):
+            return "end"
+        return "agent"
+
+    # --- EXECUTION ---
+    def run(self, topic: str):
+        logger.info(f"Running research for topic: {topic}")
+        initial_state = {"messages": [HumanMessage(content=topic)], "iteration_count": 0}
+        # Invoke the LangGraph workflow
+        result = self.workflow_app.invoke(initial_state)
+        # Clean up the report for display
+        report = result.get("final_report", "")
+        return report.replace("Final Answer:", "").strip()
+
+# --- 5. ENTRY POINT ---
+def main():
+    load_dotenv()
+    cfg = Config()
+    cfg.check_env_keys()
+
+    print("--- Web Research Agent ---")
+    topic = input("Enter research topic:\n> ").strip()
+    if not topic:
+        logger.error("No topic input, exiting.")
         sys.exit(0)
 
-    print(f"STARTING RESEARCH (Run 1) on: {research_topic}")
-    logging.info("Execution started. Check your LangSmith dashboard for live tracing.")
-
-    initial_messages = HumanMessage(content=research_topic)
-    initial_state = {"messages": [initial_messages]}
-
     try:
-        final_result = app.invoke(initial_state)
-        final_content = final_result.get('final_report', 'Report generation failed or was empty.')
-        if final_content.startswith("Final Answer:"):
-            final_content = final_content.replace("Final Answer:", "").strip()
-        print("Research complete.")
-        print("Final Report Snippet :")
-        print(final_content)
-        logging.info(f"LangSmith Trace: Check dashboard for project: {os.getenv('LANGCHAIN_PROJECT')}")
+        agent = ResearchAgent(cfg)
+        output = agent.run(topic)
+        print("FINAL RESEARCH REPORT")
+        print(output)
+        logger.info("Report generation finished. Check LangSmith for trace.")
     except Exception as e:
-        logging.critical(f"Agent execution failed unexpectedly: {e}")
-        print(f"Agent execution failed: {e}")
-        print("Please check your API keys for authorization.")
+        logger.error(f"A fatal error occurred during initialization/run: {e}", exc_info=True)
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
