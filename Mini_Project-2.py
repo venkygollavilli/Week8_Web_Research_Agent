@@ -1,7 +1,6 @@
 #implementing class-based structure,iteration,trimming,,logging and caching in the LangGraph-based Web Research Agent
 import os
 import sys
-import time
 import logging
 import warnings
 from typing import TypedDict, Annotated, List
@@ -10,12 +9,12 @@ from dotenv import load_dotenv
 
 from langchain_community.tools.tavily_search import TavilySearchResults
 from langchain_groq import ChatGroq
-from langchain_core.messages import BaseMessage, HumanMessage
-from langchain.agents import create_agent
-from langgraph.graph import StateGraph, END
+from langchain_core.messages import BaseMessage, HumanMessage  #BaseMessage is a base class designed to represent and store individual messages exchanged in the conversation between the user and the agent.,HumanMessage is from user
+from langchain.agents import create_agent # provides a ready-made agent that follows the ReAct (Reasoning + Acting) workflow.
+from langgraph.graph import StateGraph, END  #Core components of LangGraph. StateGraph defines the structure of your agent's workflow, and END signifies the termination of the workflow.
+from langchain_core.runnables import RunnableConfig  #standardized container for metadata and execution options that travels alongside the data (state) through the LangGraph workflow.adn RunnableConfig holds the rules for processing that data (the itinerary).
 from langgraph.cache.memory import InMemoryCache
 from langgraph.types import CachePolicy
-from langchain_core.runnables import RunnableConfig
 
 # Suppress deprecation warnings
 warnings.filterwarnings("ignore", category=DeprecationWarning)
@@ -30,14 +29,14 @@ logger = logging.getLogger("ResearchAgent")
 
 # --- 1. STATE DEFINITION ---
 class AgentState(TypedDict):
-    """The state for the LangGraph agent."""
+    """Defines the shape of data tracked during the agent's execution: the message history, final report string, and the number of iterations performed."""
     messages: Annotated[List[BaseMessage], add]
     final_report: str
     iteration_count: int
 
-# 2. Config class dedicated only to configuration setups and environment validation
+#Stores all configurable parameters like model name,  max iterations, max search results, and cache expiry time.
 class Config:
-    def __init__(self):
+    def __init__(self):   #self is that it's a mandatory convention in Python methods used to refer to the instance (object) itself.
         self.model_name = "llama-3.1-8b-instant"
         self.temperature = 0
         self.max_iterations = 5  # Set for multi-step research
@@ -50,6 +49,7 @@ class Config:
         missing = [k for k in keys if not os.getenv(k)]
         if missing:
             logger.warning(f"Missing environment keys: {missing}. Check your .env file.")
+        #Enable LangSmith Tracing
         if os.getenv("LANGCHAIN_API_KEY"):
              os.environ["LANGCHAIN_TRACING_V2"] = "true"
              logger.info("LangSmith tracing enabled via environment variables.")
@@ -58,8 +58,8 @@ class Config:
 # --- 3. UTILITY FUNCTIONS ---
 def trim_messages(messages: List[BaseMessage], max_length=9000) -> List[BaseMessage]:
     """Trims message history to fit within the context window limit."""
-    combined = ""
-    trimmed = []
+    combined = ""  #Tracking total length
+    trimmed = []  #Storing the final messages
     # Preserve the history starting from the end (most recent info)
     for msg in reversed(messages):
         content = str(msg.content)
@@ -75,7 +75,7 @@ def trim_messages(messages: List[BaseMessage], max_length=9000) -> List[BaseMess
 # --- 4. THE RESEARCH AGENT CLASS ---
 class ResearchAgent:
     def __init__(self, cfg: Config):
-        self.cfg = cfg
+        self.cfg = cfg #stores the configuration object (with model name, max iterations, etc.)
         self.search_tool = TavilySearchResults(max_results=cfg.max_results)
         self.llm_model = ChatGroq(model=cfg.model_name, temperature=cfg.temperature)
 
@@ -93,19 +93,20 @@ class ResearchAgent:
             system_prompt=self.agent_prompt
         )
 
-        self._build_workflow()
+        self._build_workflow()  # constructs a LangGraph StateGraph workflow with nodes and edges managing the iterative research steps, caching, and termination logic.
         logger.info("ResearchAgent initialized and LangGraph workflow ready.")
 
     def _build_workflow(self):
-        graph = StateGraph(AgentState)
+        graph = StateGraph(AgentState)  #It creates a new instance of a LangGraph, which is a system for building agent state machines.
         graph.add_node("agent", self._agent_step, cache_policy=CachePolicy(ttl=self.cfg.cache_expiry_sec))
-        graph.set_entry_point("agent")
+        graph.set_entry_point("agent")  #It specifies which node the workflow must start at.
+        #It defines the rules for moving from the "agent" node to the next step
         graph.add_conditional_edges(
             "agent",
             self._router,
             {"agent": "agent", "end": END},
         )
-        self.workflow_app = graph.compile(cache=InMemoryCache())
+        self.workflow_app = graph.compile(cache=InMemoryCache())  #It takes the defined graph structure (nodes and edges) and compiles it into a runnable application (workflow_app).
 
     # --- GRAPH NODE ---
     def _agent_step(self, state: AgentState, config: RunnableConfig) -> dict:
